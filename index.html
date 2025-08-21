@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Child Safety – Live Location Link</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Leaflet (OpenStreetMap) for maps -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-o9N1j7kG6kMxZ1C8GkS0h6a7qN5CBrum1+1l2aIu01c=" crossorigin=""></script>
+  <!-- Firebase (Realtime Database) – replace config below with your project's values -->
+  <script type="module" defer>
+    // ========= HOW THIS WORKS =========
+    // This single HTML file supports two modes:
+    // 1) CHILD mode: Shares live GPS to Firebase under /trackers/{trackerId}
+    // 2) PARENT mode: Listens to the same path and shows live updates on a map
+    // Create a free Firebase project → Realtime Database → test mode (then add rules below)
+    // Replace the firebaseConfig object with your own credentials from Firebase console.
+
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js";
+    import { getDatabase, ref, set, onValue } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-database.js";
+
+    // ---- 1) INSERT YOUR FIREBASE CONFIG HERE ----
+    const firebaseConfig = {
+      apiKey: "YOUR_API_KEY",
+      authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
+      databaseURL: "https://YOUR_PROJECT_ID-default-rtdb.firebaseio.com",
+      projectId: "YOUR_PROJECT_ID",
+      storageBucket: "YOUR_PROJECT_ID.appspot.com",
+      messagingSenderId: "YOUR_SENDER_ID",
+      appId: "YOUR_APP_ID"
+    };
+
+    // Optional but recommended: minimal database security
+    // In Firebase Realtime Database → Rules, set something like:
+    // {
+    //   "rules": {
+    //     "trackers": {
+    //       "$id": {
+    //         ".read": "auth != null || query.orderByChild != null", // loosen as needed
+    //         ".write": "true" // or use custom auth/secret
+    //       }
+    //     }
+    //   }
+    // }
+    // For production: lock writes to only the child device using anonymous or custom auth.
+
+    // ---- 2) APP INIT ----
+    const app = initializeApp(firebaseConfig);
+    const db = getDatabase(app);
+
+    // ---- 3) DOM HELPERS ----
+    const $ = (s) => document.querySelector(s);
+    const params = new URLSearchParams(location.search);
+
+    // Elements
+    const modeRadios = document.getElementsByName('mode');
+    const trackerIdInput = $('#trackerId');
+    const accuracySel = $('#accuracy');
+    const intervalSel = $('#interval');
+    const statusEl = $('#status');
+    const shareParentLinkEl = $('#shareParentLink');
+    const shareChildLinkEl = $('#shareChildLink');
+    const copyParentBtn = $('#copyParent');
+    const copyChildBtn = $('#copyChild');
+    const startBtn = $('#start');
+    const stopBtn = $('#stop');
+    const mapEl = $('#map');
+    let map, marker, circle;
+
+    // ---- 4) MAP SETUP ----
+    function ensureMap() {
+      if (map) return map;
+      map = L.map('map', { zoomControl: true });
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+      }).addTo(map);
+      return map;
+    }
+
+    function updateMarker(lat, lng, acc) {
+      ensureMap();
+      const latLng = [lat, lng];
+      if (!marker) {
+        marker = L.marker(latLng).addTo(map);
+      } else {
+        marker.setLatLng(latLng);
+      }
+      if (!circle) {
+        circle = L.circle(latLng, { radius: acc || 0 }).addTo(map);
+      } else {
+        circle.setLatLng(latLng);
+        circle.setRadius(acc || 0);
+      }
+      map.setView(latLng, Math.max(map.getZoom(), 16));
+    }
+
+    // ---- 5) MODE HANDLING ----
+    function getMode() {
+      for (const r of modeRadios) if (r.checked) return r.value;
+      return 'parent';
+    }
+
+    // Pre-fill from URL (?mode=child|parent & id=XXXX)
+    const urlMode = params.get('mode');
+    const urlId = params.get('id');
+    if (urlMode === 'child' || urlMode === 'parent') {
+      document.querySelector(`#mode-${urlMode}`).checked = true;
+    }
+    if (urlId) trackerIdInput.value = urlId;
+
+    function refreshShareLinks() {
+      const id = (trackerIdInput.value || '').trim();
+      if (!id) {
+        shareParentLinkEl.textContent = '—';
+        shareChildLinkEl.textContent = '—';
+        return;
+      }
+      const base = location.origin + location.pathname;
+      shareParentLinkEl.textContent = `${base}?mode=parent&id=${encodeURIComponent(id)}`;
+      shareChildLinkEl.textContent = `${base}?mode=child&id=${encodeURIComponent(id)}`;
+    }
+
+    trackerIdInput.addEventListener('input', refreshShareLinks);
+    refreshShareLinks();
+
+    copyParentBtn.addEventListener('click', () => navigator.clipboard.writeText(shareParentLinkEl.textContent));
+    copyChildBtn.addEventListener('click', () => navigator.clipboard.writeText(shareChildLinkEl.textContent));
+
+    // ---- 6) CHILD MODE: SHARE LOCATION ----
+    let watchId = null;
+    let lastSent = 0;
+
+    function toAccuracy(opt) {
+      switch (opt) {
+        case 'high': return true;
+        case 'balanced': return false;
+        case 'low': return false;
+        default: return false;
+      }
+    }
+
+    function getMinDistanceMeters(opt) {
+      switch (opt) {
+        case 'high': return 5;      // send if moved ≥5m
+        case 'balanced': return 25; // ≥25m
+        case 'low': return 75;      // ≥75m
+        default: return 25;
+      }
+    }
+
+    function getIntervalMs(opt) {
+      switch (opt) {
+        case 'fast': return 5000;   // 5s
+        case 'normal': return 15000;// 15s
+        case 'slow': return 30000;  // 30s
+        default: return 15000;
+      }
+    }
+
+    function haversine(a, b) {
+      const R = 6371000; // m
+      const dLat = (b.lat - a.lat) * Math.PI / 180;
+      const dLng = (b.lng - a.lng) * Math.PI / 180;
+      const s1 = Math.sin(dLat/2) ** 2;
+      const s2 = Math.cos(a.lat * Math.PI/180) * Math.cos(b.lat * Math.PI/180) * Math.sin(dLng/2) ** 2;
+      return 2 * R * Math.asin(Math.sqrt(s1 + s2));
+    }
+
+    let lastPos = null;
+
+    function startSharing() {
+      const id = (trackerIdInput.value || '').trim();
+      if (!id) {
+        alert('Please enter a Tracker ID');
+        return;
+      }
+      const mode = getMode();
+      if (mode !== 'child') {
+        alert('Switch to CHILD mode to share location');
+        return;
+      }
+      const enableHighAcc = toAccuracy(accuracySel.value);
+      const minMove = getMinDistanceMeters(accuracySel.value);
+      const minInterval = getIntervalMs(intervalSel.value);
+
+      if (!('geolocation' in navigator)) {
+        alert('Geolocation not supported on this device/browser');
+        return;
+      }
+
+      statusEl.textContent = 'Requesting location permission…';
+
+      watchId = navigator.geolocation.watchPosition(async (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        const now = Date.now();
+        const current = { lat: latitude, lng: longitude };
+
+        // Throttle by distance & time
+        const farEnough = !lastPos || haversine(lastPos, current) >= minMove;
+        const timeEnough = now - lastSent >= minInterval;
+        if (!farEnough && !timeEnough) return; // skip
+
+        lastPos = current; lastSent = now;
+
+        // Write to Firebase
+        const path = ref(db, `trackers/${id}`);
+        await set(path, {
+          lat: latitude,
+          lng: longitude,
+          accuracy,
+          ts: now,
+          battery: navigator.getBattery ? (await navigator.getBattery()).level : null
+        });
+
+        statusEl.textContent = `Shared at ${new Date(now).toLocaleTimeString()} (±${Math.round(accuracy)}m)`;
+        updateMarker(latitude, longitude, accuracy);
+      }, (err) => {
+        statusEl.textContent = `Error: ${err.message}`;
+      }, {
+        enableHighAccuracy: enableHighAcc,
+        maximumAge: 0,
+        timeout: 15000
+      });
+
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+    }
+
+    function stopSharing() {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+      statusEl.textContent = 'Sharing stopped';
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    startBtn.addEventListener('click', startSharing);
+    stopBtn.addEventListener('click', stopSharing);
+
+    // ---- 7) PARENT MODE: LISTEN & VIEW ----
+    function startListening() {
+      const id = (trackerIdInput.value || '').trim();
+      if (!id) return;
+      const mode = getMode();
+      if (mode !== 'parent') return;
+      const r = ref(db, `trackers/${id}`);
+      onValue(r, (snap) => {
+        const val = snap.val();
+        if (!val) return;
+        updateMarker(val.lat, val.lng, val.accuracy);
+        statusEl.textContent = `Last update: ${new Date(val.ts).toLocaleTimeString()} (±${Math.round(val.accuracy||0)}m)`;
+      });
+    }
+
+    // Auto-start listener if URL says parent
+    window.addEventListener('load', () => {
+      if (getMode() === 'parent') startListening();
+    });
+
+    // Switch behavior on mode change
+    for (const r of modeRadios) {
+      r.addEventListener('change', () => {
+        stopSharing();
+        statusEl.textContent = '';
+        if (getMode() === 'parent') startListening();
+      });
+    }
+  </script>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 dark:bg-slate-900 dark:text-slate-100">
+  <div class="max-w-4xl mx-auto p-4 sm:p-6 space-y-4">
+    <header class="flex items-center justify-between">
+      <h1 class="text-2xl sm:text-3xl font-bold">Child Safety – Live Location Link</h1>
+      <span class="text-xs opacity-70">Single‑file HTML (Firebase + Leaflet)</span>
+    </header>
+
+    <section class="grid gap-3 md:grid-cols-3 bg-white/70 dark:bg-slate-800/60 rounded-2xl shadow p-4">
+      <div class="col-span-2 space-y-3">
+        <div class="flex items-center gap-3">
+          <label class="inline-flex items-center gap-2 p-2 rounded-xl bg-slate-100 dark:bg-slate-700">
+            <input type="radio" name="mode" id="mode-parent" value="parent" class="accent-indigo-600" checked>
+            <span class="font-semibold">PARENT</span>
+          </label>
+          <label class="inline-flex items-center gap-2 p-2 rounded-xl bg-slate-100 dark:bg-slate-700">
+            <input type="radio" name="mode" id="mode-child" value="child" class="accent-indigo-600">
+            <span class="font-semibold">CHILD</span>
+          </label>
+        </div>
+
+        <div class="grid sm:grid-cols-2 gap-3">
+          <label class="block">
+            <span class="text-sm font-medium">Tracker ID</span>
+            <input id="trackerId" class="mt-1 w-full rounded-xl border px-3 py-2 bg-white/70 dark:bg-slate-900/40" placeholder="e.g., MADHU123" />
+            <p class="text-xs opacity-70 mt-1">Share the same ID between child & parent. Avoid personal names; use a code.</p>
+          </label>
+
+          <div class="grid grid-cols-2 gap-3">
+            <label class="block">
+              <span class="text-sm font-medium">Accuracy</span>
+              <select id="accuracy" class="mt-1 w-full rounded-xl border px-3 py-2 bg-white/70 dark:bg-slate-900/40">
+                <option value="balanced">Balanced</option>
+                <option value="high">High (more battery)</option>
+                <option value="low">Low (saves battery)</option>
+              </select>
+            </label>
+
+            <label class="block">
+              <span class="text-sm font-medium">Update Interval</span>
+              <select id="interval" class="mt-1 w-full rounded-xl border px-3 py-2 bg-white/70 dark:bg-slate-900/40">
+                <option value="normal">15 sec</option>
+                <option value="fast">5 sec</option>
+                <option value="slow">30 sec</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="start" class="px-4 py-2 rounded-2xl bg-indigo-600 text-white font-semibold shadow">Start</button>
+          <button id="stop" class="px-4 py-2 rounded-2xl bg-slate-200 dark:bg-slate-700 font-semibold shadow" disabled>Stop</button>
+          <span id="status" class="text-sm opacity-80"></span>
+        </div>
+
+        <div class="grid sm:grid-cols-2 gap-3 mt-2">
+          <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-700">
+            <div class="text-xs opacity-70">Parent tracking link</div>
+            <div class="font-mono text-xs break-all" id="shareParentLink">—</div>
+            <button id="copyParent" class="mt-1 text-xs underline">Copy</button>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-100 dark:bg-slate-700">
+            <div class="text-xs opacity-70">Child sharing link</div>
+            <div class="font-mono text-xs break-all" id="shareChildLink">—</div>
+            <button id="copyChild" class="mt-1 text-xs underline">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="text-sm space-y-2 bg-slate-100/60 dark:bg-slate-700/50 p-3 rounded-xl">
+        <h2 class="font-semibold">Setup (once)</h2>
+        <ol class="list-decimal list-inside space-y-1">
+          <li>Create a free <a class="underline" href="https://console.firebase.google.com/" target="_blank" rel="noopener">Firebase</a> project.</li>
+          <li>Enable <span class="font-medium">Realtime Database</span> and copy your web app config → paste above.</li>
+          <li>Host this file anywhere (even locally) and open links on phones.</li>
+        </ol>
+        <h2 class="font-semibold pt-2">How to use</h2>
+        <ul class="list-disc list-inside space-y-1">
+          <li>Choose a secret <span class="font-medium">Tracker ID</span> (e.g., <code>MADHU123</code>).</li>
+          <li>On child phone → open <span class="font-medium">Child</span> link → tap <span class="font-medium">Start</span>.</li>
+          <li>On parent phone → open <span class="font-medium">Parent</span> link to view live location.</li>
+        </ul>
+        <h2 class="font-semibold pt-2">Privacy tips</h2>
+        <ul class="list-disc list-inside space-y-1">
+          <li>Use a random ID; rotate it periodically.</li>
+          <li>Lock Firebase rules for write access to the child device only.</li>
+          <li>Stop sharing when not needed.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <section class="h-[60vh] min-h-[340px] bg-white/70 dark:bg-slate-800/60 rounded-2xl shadow overflow-hidden">
+      <div id="map" class="w-full h-full"></div>
+    </section>
+
+    <footer class="text-xs opacity-70 text-center">
+      Works best on modern mobile browsers. Geolocation requires user permission.
+    </footer>
+  </div>
+</body>
+</html>
